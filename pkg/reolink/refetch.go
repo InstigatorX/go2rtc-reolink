@@ -237,6 +237,7 @@ func (p *Producer) readHistory(ctx context.Context, input profileInput, cadence 
 	var candidate refetchMarks
 	var replay mediaProbe
 	trial := p.pipeline
+	trial.timing = nil // Speculative history checks are not new observations.
 	// Validate against a private snapshot without publishing tracks or counters.
 	trial.medias, trial.videoMedia, trial.videoResyncs = nil, nil, nil
 	trial.epoch = mediaEpoch{}

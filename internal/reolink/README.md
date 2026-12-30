@@ -189,6 +189,33 @@ While the stream is active, open `/api/streams?src=camera` on the go2rtc API, re
 
 A shortened frame can count in both `boundary_adjustments` and `short_video_units`. For troubleshooting, include the `reolink` object, the camera model and firmware, and the affected profile. For VAAPI failures, include the GPU and driver versions and redacted Frigate and go2rtc logs around the first error.
 
+### Video timestamps and B-pictures
+
+With a viewer or recorder active, replace `camera` with the configured stream name.
+
+```sh
+curl -fsS 'http://localhost:1984/api/streams?src=camera' |
+  jq '.producers[] | select(.reolink) | .reolink'
+```
+
+Compare the same profile and generation across several GOPs. Counters include structurally valid pictures before admission and timestamp filtering, even during resync. They exclude speculative refetch checks. A media discontinuity clears the comparison window and cached HEVC picture parameter sets (PPS). Totals persist until the producer is replaced.
+
+| Field | Meaning |
+| --- | --- |
+| `video_pictures` | Pictures inspected, including those later suppressed |
+| `video_b_frames` | Pictures whose first slice header indicates B in H.264 or base-layer H.265 |
+| `video_slice_unknown` | Unclassified pictures, including unavailable HEVC PPS or unreadable headers |
+| `video_timestamp_backsteps` | Backward steps between consecutive inspected camera timestamps using signed 32-bit modular differences |
+| `video_timestamp_backstep_max_us` | Largest such step in microseconds |
+| `video_timestamp_b_backsteps` | Backsteps landing on a B-picture |
+| `video_timestamp_unknown_backsteps` | Backsteps landing on an unclassified picture |
+| `video_timestamp_duplicates` | Equal consecutive timestamps |
+| `video_timestamp_wraps` | Forward steps crossing zero on the 32-bit camera clock |
+| `video_timestamp_resyncs` | Entries into resync caused by a backward timestamp relative to the accepted clock |
+| `video_reorder_depth` | Greatest distance in pictures to an earlier arrival with a later timestamp, looking back up to 16 pictures |
+
+A positive B count shows B slices even if timestamps always increase. Frequent B backsteps suggest presentation reordering. Backsteps without B slices and with few unknowns point toward timestamp or delivery irregularities. Large unknown counts limit that conclusion. Timestamp depth can also reflect clock resets. These are header observations and do not reconstruct picture order or establish whether a timestamp is PTS or DTS. No packet timing or recovery decisions depend on these counters.
+
 ### Intel VAAPI detection
 
 Intel hardware decoding failed on two D340P doorbell substreams in one report. Software decoding worked on the same Intel N100 with the iHD driver and FFmpeg 8.0. If you see the same error, try software decoding and include the details under [Diagnostics](#diagnostics) in your report. [Report](https://github.com/AlexxIT/go2rtc/pull/2413#issuecomment-7476115471)
