@@ -111,18 +111,66 @@ func RTPDepay(codec *core.Codec, handler core.HandlerFunc) core.HandlerFunc {
 }
 
 func RTPPay(codec *core.Codec, handler core.HandlerFunc) core.HandlerFunc {
-	return rtpPay(auTime(codec), handler)
+	duration := auTime(codec)
+	var start, next uint32
+	var started bool
+
+	return rtpPay(func(source uint32) uint32 {
+		// Count AUs through rounding, missing timestamps and small gaps.
+		// Signed modular differences preserve normal RTP wraparound.
+		gap := int32(source - start - next)
+		limit := int32(4 * duration)
+		switch {
+		case !started || gap < -limit:
+			// A new source origin must not rewind the output timeline.
+			start, started = source-next, true
+		case gap > limit:
+			next += uint32(gap)
+		}
+		ts := next
+		next += duration
+		return ts
+	}, handler)
+}
+
+// RTPPayContinuous keeps a fixed frame cadence for camera backchannels.
+func RTPPayContinuous(codec *core.Codec, handler core.HandlerFunc) core.HandlerFunc {
+	duration := auTime(codec)
+	var next uint32
+	return rtpPay(func(uint32) uint32 {
+		ts := next
+		next += duration
+		return ts
+	}, handler)
 }
 
 // RTPPayWithSourceClock expects raw access units timestamped in RTP clock
-// ticks, as provided by the NUT producer. Preserve gaps between packets.
+// ticks, as provided by the NUT producer. Preserve even short forward gaps.
 func RTPPayWithSourceClock(handler core.HandlerFunc) core.HandlerFunc {
-	return rtpPay(0, handler)
+	return RTPPaySource(nil, handler)
 }
 
-func rtpPay(duration uint32, handler core.HandlerFunc) core.HandlerFunc {
+// RTPPaySource follows the input clock and uses the negotiated frame length
+// when the source has a missing or repeated timestamp.
+func RTPPaySource(codec *core.Codec, handler core.HandlerFunc) core.HandlerFunc {
+	duration := auTime(codec)
+	var previous, ts uint32
+	var started bool
+	return rtpPay(func(source uint32) uint32 {
+		if !started {
+			ts, started = source, true
+		} else if delta := int32(source - previous); delta > 0 {
+			ts += uint32(delta)
+		} else {
+			ts += duration
+		}
+		previous = source
+		return ts
+	}, handler)
+}
+
+func rtpPay(timestamp func(uint32) uint32, handler core.HandlerFunc) core.HandlerFunc {
 	var seq uint16
-	var ts uint32
 
 	return func(packet *rtp.Packet) {
 		if packet.Version != RTPPacketVersionAAC {
@@ -131,10 +179,6 @@ func rtpPay(duration uint32, handler core.HandlerFunc) core.HandlerFunc {
 		}
 		if len(packet.Payload) > 0x1FFF {
 			return
-		}
-
-		if duration == 0 {
-			ts = packet.Timestamp
 		}
 
 		// support ONLY one unit in payload
@@ -150,14 +194,13 @@ func rtpPay(duration uint32, handler core.HandlerFunc) core.HandlerFunc {
 				Version:        2,
 				Marker:         true,
 				SequenceNumber: seq,
-				Timestamp:      ts,
+				Timestamp:      timestamp(packet.Timestamp),
 			},
 			Payload: payload,
 		}
 		handler(&clone)
 
 		seq++
-		ts += duration
 	}
 }
 

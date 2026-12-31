@@ -230,6 +230,8 @@ func (p *Producer) initReceivers() {
 	p.Medias = p.pipeline.medias
 	for _, media := range p.pipeline.medias {
 		receiver := core.NewReceiver(media, media.Codecs[0])
+		// nextEpoch already aligns these tracks across profile replacements.
+		receiver.ContinuousClock = true
 		p.Receivers = append(p.Receivers, receiver)
 		if media.Kind == core.KindVideo {
 			p.video = receiver

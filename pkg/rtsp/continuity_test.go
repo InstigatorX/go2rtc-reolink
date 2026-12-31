@@ -2,10 +2,12 @@ package rtsp
 
 import (
 	"encoding/binary"
+	"net/url"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/AlexxIT/go2rtc/pkg/aac"
 	"github.com/AlexxIT/go2rtc/pkg/core"
 	"github.com/pion/rtp"
 )
@@ -71,8 +73,10 @@ func TestRTSPReceiverReplacement(t *testing.T) {
 		replace() // no packets in the intermediate generation
 		send(65535, 0xfffffff0, 77, true)
 		send(0, 5984, 77, true)
-		check(5, 1176000)
-		check(6, 1182000)
+		// Exactly three seconds since the first packet. The burst of
+		// reordered frames above must not add a frame to the gap.
+		check(5, 1170000)
+		check(6, 1176000)
 		if conn.buf.Len() != 0 {
 			t.Fatal("unexpected trailing packets")
 		}
@@ -107,7 +111,8 @@ func TestRTSPAudioSessionChange(t *testing.T) {
 			}
 			return got.Header
 		}
-		send(5, 100, 10)
+		send(5, 0xffffff50, 10)
+		time.Sleep(20 * time.Millisecond)
 		if h := send(6, 0xfffffff0, 11); h.SSRC != 6 || h.Timestamp != 0xfffffff0 {
 			t.Fatalf("changed original session: %+v", h)
 		}
@@ -157,4 +162,56 @@ func TestRTSPReconnectDuringLargeFrame(t *testing.T) {
 			t.Fatalf("incorrect continuation after partial frame: %+v", got.Header)
 		}
 	})
+}
+
+func TestRawAACReconnect(t *testing.T) {
+	for _, tc := range []struct {
+		name, query, config string
+		rate, frame         uint32
+	}{
+		{"default", "", "1588", 8000, 1024},
+		{"source", "aac_clock=source", "1588", 8000, 1024},
+		{"short ELD", "aac_clock=source", "f8ec3000", 24000, 480},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				conn := &interleavedBufferConn{}
+				c := &Conn{conn: conn, mode: core.ModePassiveConsumer, URL: &url.URL{RawQuery: tc.query}}
+				c.state.Store(StatePlay)
+				c.playOK.Store(true)
+				codec := &core.Codec{Name: core.CodecAAC, ClockRate: tc.rate, PayloadType: core.PayloadTypeRAW, FmtpLine: aac.FMTP + tc.config}
+				r := core.NewReceiver(nil, codec)
+				if err := c.AddTrack(nil, codec, r); err != nil {
+					t.Fatal(err)
+				}
+				defer c.Senders[0].Close()
+				send := func(ts uint32) uint32 {
+					t.Helper()
+					r.Input(&rtp.Packet{Header: rtp.Header{Timestamp: ts}, Payload: []byte{1}})
+					synctest.Wait()
+					b := conn.buf.Next(conn.buf.Len())
+					if len(b) < 4 {
+						t.Fatal("missing audio packet")
+					}
+					var pkt rtp.Packet
+					if err := pkt.Unmarshal(b[4:]); err != nil {
+						t.Fatal(err)
+					}
+					return pkt.Timestamp
+				}
+				base := send(0xfffffff0)
+				time.Sleep(2 * time.Second)
+				next := core.NewReceiver(nil, codec)
+				r.Replace(next)
+				r = next
+				got := send(500)
+				if got-base != 2*tc.rate {
+					t.Fatalf("gap %d ticks, want %d", got-base, 2*tc.rate)
+				}
+				if step := send(0) - got; step != tc.frame {
+					t.Fatalf("step after clock rollback %d, want %d", step, tc.frame)
+				}
+			})
+		})
+	}
 }

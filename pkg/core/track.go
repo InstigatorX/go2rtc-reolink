@@ -12,7 +12,13 @@ var ErrCantGetTrack = errors.New("can't get track")
 
 type Receiver struct {
 	Node
-	session atomic.Uint32
+	session   atomic.Uint32
+	timeline  mediaTimeline
+	clockRate uint32
+
+	// Set before streaming if the producer already preserves a common
+	// audio/video clock across connections.
+	ContinuousClock bool `json:"-"`
 
 	// Deprecated: should be removed
 	Media *Media `json:"-"`
@@ -28,13 +34,26 @@ func NewReceiver(media *Media, codec *Codec) *Receiver {
 		Node:  Node{id: NewID(), Codec: codec},
 		Media: media,
 	}
+	// WebRTC can adopt a different payload type during negotiation.
+	// The clock rate is fixed for the lifetime of this receiver.
+	if codec != nil {
+		r.clockRate = codec.ClockRate
+	}
 	r.session.Store(r.id)
 	r.Input = func(packet *Packet) {
-		session := r.session.Load()
 		r.mu.Lock()
+		session := r.session.Load()
 		r.Bytes += len(packet.Payload)
 		r.Packets++
 		childs := r.childs
+		if len(childs) != 0 && !r.ContinuousClock && r.clockRate != 0 {
+			if ts := r.timeline.translate(packet.Timestamp, r.clockRate); ts != packet.Timestamp {
+				// The producer may reuse the packet. Share its payload only.
+				clone := *packet
+				clone.Timestamp = ts
+				packet = &clone
+			}
+		}
 		r.mu.Unlock()
 
 		for _, child := range childs {
@@ -64,12 +83,28 @@ func (r *Receiver) Senders() []*Sender {
 
 // Deprecated: should be removed
 func (r *Receiver) Replace(target *Receiver) {
-	MoveNode(&target.Node, &r.Node)
+	// Detach the timeline and its consumers at the same packet boundary.
+	// Never hold both receiver locks across a source swap.
+	r.mu.Lock()
+	timeline, children := r.timeline, r.childs
+	r.childs = nil
+	r.mu.Unlock()
+
+	target.mu.Lock()
+	if !timeline.start.IsZero() && !target.ContinuousClock && r.clockRate == target.clockRate {
+		timeline.pending = true
+		target.timeline = timeline
+	}
+	target.adoptLocked(children)
+	target.mu.Unlock()
 }
 
 // SourceChanged signals a new session that reuses the same receiver.
 func (r *Receiver) SourceChanged() {
+	r.mu.Lock()
 	r.session.Store(NewID())
+	r.timeline.pending = !r.timeline.start.IsZero()
+	r.mu.Unlock()
 }
 
 func (r *Receiver) Close() {
@@ -121,6 +156,7 @@ func NewSender(media *Media, codec *Codec) *Sender {
 		Media: media,
 		buf:   buf,
 	}
+	s.inputFrom = s.enqueue
 	s.Input = func(packet *Packet) {
 		s.enqueue(nil, 0, packet)
 	}
@@ -138,7 +174,7 @@ func (s *Sender) enqueue(from *Receiver, session uint32, packet *Packet) {
 		if s.parent != &from.Node || session != from.session.Load() {
 			return
 		}
-		if s.session != 0 && s.session != session {
+		if s.OnSourceChange != nil && s.session != 0 && s.session != session {
 			// Keep the boundary pending if the queue is full.
 			select {
 			case s.buf <- sourceChange:
@@ -171,9 +207,6 @@ func (s *Sender) Bind(parent *Receiver) {
 }
 
 func (s *Sender) WithParent(parent *Receiver) *Sender {
-	if s.OnSourceChange != nil {
-		s.inputFrom = s.enqueue
-	}
 	s.Node.WithParent(&parent.Node)
 	return s
 }

@@ -217,10 +217,20 @@ func TestSenderIgnoresStaleSource(t *testing.T) {
 		s.OnSourceChange = func() { got = append(got, 0) }
 		s.Handler = func(p *Packet) { got = append(got, p.Payload[0]) }
 		s.HandleRTP(old)
+		// A consumer without a source-change callback also rejects stale
+		// packets, but never receives a queue marker.
+		plain := NewSender(nil, old.Codec)
+		defer plain.Close()
+		var media []byte
+		plain.Handler = func(p *Packet) { media = append(media, p.Payload[0]) }
+		plain.HandleRTP(old)
 		old.Input(&Packet{Payload: []byte{1}})
 		old.Input(&Packet{Payload: []byte{2}})
 		next.Input(&Packet{Payload: []byte{3}})
 		synctest.Wait()
+		if !slices.Equal(media, []byte{1, 3}) {
+			t.Fatalf("plain output %v, want [1 3]", media)
+		}
 		if !slices.Equal(got, []byte{1, 0, 3}) {
 			t.Fatalf("output %v, want [1 0 3]", got)
 		}

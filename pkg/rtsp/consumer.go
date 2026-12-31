@@ -97,7 +97,7 @@ func (c *Conn) AddTrack(media *core.Media, codec *core.Codec, track *core.Receiv
 		// Use the original codec for the raw/RTP distinction.
 		src := track.Codec
 		if src.IsRTP() && src.ClockRate != 0 {
-			clock := &rtpContinuity{rate: src.ClockRate}
+			clock := &rtpContinuity{}
 			// Rebuild packetizers and discard any partial frame on reconnect.
 			sender.OnSourceChange = func() {
 				sender.Handler = c.newPacketWriter(src, channel, codec.PayloadType, clock)
@@ -275,7 +275,9 @@ func (c *Conn) newPacketWriter(codec *core.Codec, channel, payloadType uint8, cl
 		case core.CodecAAC, core.CodecELD:
 			if codec.Name == core.CodecAAC && c.mode == core.ModePassiveConsumer &&
 				c.URL != nil && c.URL.Query().Get("aac_clock") == "source" {
-				handlerFunc = aac.RTPPayWithSourceClock(handlerFunc)
+				handlerFunc = aac.RTPPaySource(codec, handlerFunc)
+			} else if c.mode == core.ModeActiveProducer {
+				handlerFunc = aac.RTPPayContinuous(codec, handlerFunc)
 			} else {
 				handlerFunc = aac.RTPPay(codec, handlerFunc)
 			}
