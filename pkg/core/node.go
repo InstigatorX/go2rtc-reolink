@@ -28,10 +28,11 @@ type Node struct {
 	Input  HandlerFunc
 	Output HandlerFunc
 
-	id       uint32
-	childs   []*Node
-	parent   *Node
-	keyframe func()
+	id        uint32
+	childs    []*Node
+	parent    *Node
+	keyframe  func()
+	inputFrom func(*Receiver, uint32, *Packet)
 
 	mu sync.Mutex
 }
@@ -105,14 +106,13 @@ func MoveNode(dst, src *Node) {
 	src.mu.Unlock()
 
 	dst.mu.Lock()
-	dst.childs = childs
-	dst.mu.Unlock()
-
 	for _, child := range childs {
 		child.mu.Lock()
 		child.parent = dst
 		child.mu.Unlock()
 	}
+	dst.childs = childs
+	dst.mu.Unlock()
 }
 
 // OnKeyframe sets the handler that asks the source of this node for a keyframe.

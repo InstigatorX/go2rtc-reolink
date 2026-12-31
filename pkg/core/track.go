@@ -3,6 +3,7 @@ package core
 import (
 	"encoding/json"
 	"errors"
+	"sync/atomic"
 
 	"github.com/pion/rtp"
 )
@@ -11,6 +12,7 @@ var ErrCantGetTrack = errors.New("can't get track")
 
 type Receiver struct {
 	Node
+	session atomic.Uint32
 
 	// Deprecated: should be removed
 	Media *Media `json:"-"`
@@ -26,7 +28,9 @@ func NewReceiver(media *Media, codec *Codec) *Receiver {
 		Node:  Node{id: NewID(), Codec: codec},
 		Media: media,
 	}
+	r.session.Store(r.id)
 	r.Input = func(packet *Packet) {
+		session := r.session.Load()
 		r.mu.Lock()
 		r.Bytes += len(packet.Payload)
 		r.Packets++
@@ -34,7 +38,11 @@ func NewReceiver(media *Media, codec *Codec) *Receiver {
 		r.mu.Unlock()
 
 		for _, child := range childs {
-			child.Input(packet)
+			if child.inputFrom != nil {
+				child.inputFrom(r, session, packet)
+			} else {
+				child.Input(packet)
+			}
 		}
 	}
 	return r
@@ -59,9 +67,17 @@ func (r *Receiver) Replace(target *Receiver) {
 	MoveNode(&target.Node, &r.Node)
 }
 
+// SourceChanged signals a new session that reuses the same receiver.
+func (r *Receiver) SourceChanged() {
+	r.session.Store(NewID())
+}
+
 func (r *Receiver) Close() {
 	r.Node.Close()
 }
+
+// Private queue marker, never delivered as a media packet.
+var sourceChange = &Packet{}
 
 type Sender struct {
 	Node
@@ -71,12 +87,17 @@ type Sender struct {
 	// Deprecated:
 	Handler HandlerFunc `json:"-"`
 
+	// Set before binding. Called on the sender goroutine between the last
+	// queued packet from the old source and the first from its replacement.
+	OnSourceChange func() `json:"-"`
+
 	Bytes   int `json:"bytes,omitempty"`
 	Packets int `json:"packets,omitempty"`
 	Drops   int `json:"drops,omitempty"`
 
-	buf  chan *Packet
-	done chan struct{}
+	session uint32
+	buf     chan *Packet
+	done    chan struct{}
 }
 
 func NewSender(media *Media, codec *Codec) *Sender {
@@ -101,21 +122,41 @@ func NewSender(media *Media, codec *Codec) *Sender {
 		buf:   buf,
 	}
 	s.Input = func(packet *Packet) {
-		s.mu.Lock()
-		// unblock write to nil chan - OK, write to closed chan - panic
-		select {
-		case s.buf <- packet:
-			s.Bytes += len(packet.Payload)
-			s.Packets++
-		default:
-			s.Drops++
-		}
-		s.mu.Unlock()
+		s.enqueue(nil, 0, packet)
 	}
 	s.Output = func(packet *Packet) {
 		s.Handler(packet)
 	}
 	return s
+}
+
+func (s *Sender) enqueue(from *Receiver, session uint32, packet *Packet) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if from != nil {
+		// A receiver can still be walking an old snapshot of its children.
+		if s.parent != &from.Node || session != from.session.Load() {
+			return
+		}
+		if s.session != 0 && s.session != session {
+			// Keep the boundary pending if the queue is full.
+			select {
+			case s.buf <- sourceChange:
+			default:
+				s.Drops++
+				return
+			}
+		}
+		s.session = session
+	}
+	// Closing sets buf to nil so a late packet takes the default case.
+	select {
+	case s.buf <- packet:
+		s.Bytes += len(packet.Payload)
+		s.Packets++
+	default:
+		s.Drops++
+	}
 }
 
 // Deprecated: should be removed
@@ -130,6 +171,9 @@ func (s *Sender) Bind(parent *Receiver) {
 }
 
 func (s *Sender) WithParent(parent *Receiver) *Sender {
+	if s.OnSourceChange != nil {
+		s.inputFrom = s.enqueue
+	}
 	s.Node.WithParent(&parent.Node)
 	return s
 }
@@ -146,6 +190,10 @@ func (s *Sender) Start() {
 	// pass buf directly so that it's impossible for buf to be nil
 	go func(buf chan *Packet) {
 		for packet := range buf {
+			if packet == sourceChange {
+				s.OnSourceChange()
+				continue
+			}
 			s.Output(packet)
 		}
 		close(s.done)

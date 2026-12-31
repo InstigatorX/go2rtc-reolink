@@ -175,3 +175,54 @@ func TestSenderConcurrentState(t *testing.T) {
 		t.Fatal("sender is not closed")
 	}
 }
+
+func TestSenderSourceChangeWithFullQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		track := NewReceiver(nil, &Codec{})
+		s := NewSender(nil, track.Codec)
+		defer s.Close()
+		var got []byte
+		s.OnSourceChange = func() { got = append(got, 0) }
+		s.Handler = func(p *Packet) { got = append(got, p.Payload[0]) }
+		s.Bind(track)
+		for range cap(s.buf) {
+			track.Input(&Packet{Payload: []byte{1}})
+		}
+		track.SourceChanged()
+		track.Input(&Packet{Payload: []byte{2}}) // queue still full
+		s.Start()
+		synctest.Wait()
+		track.Input(&Packet{Payload: []byte{3}})
+		synctest.Wait()
+		if s.Drops != 1 || len(got) != cap(s.buf)+2 || !slices.Equal(got[cap(s.buf)-1:], []byte{1, 0, 3}) {
+			t.Fatalf("drops=%d, output=%v", s.Drops, got)
+		}
+	})
+}
+
+func TestSenderIgnoresStaleSource(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		old := NewReceiver(nil, &Codec{})
+		next := NewReceiver(nil, old.Codec)
+		// Switch sources while the old receiver is walking a snapshot.
+		first := &Node{Input: func(p *Packet) {
+			if p.Payload[0] == 2 {
+				old.Replace(next)
+			}
+		}}
+		first.WithParent(&old.Node)
+		s := NewSender(nil, old.Codec)
+		defer s.Close()
+		var got []byte
+		s.OnSourceChange = func() { got = append(got, 0) }
+		s.Handler = func(p *Packet) { got = append(got, p.Payload[0]) }
+		s.HandleRTP(old)
+		old.Input(&Packet{Payload: []byte{1}})
+		old.Input(&Packet{Payload: []byte{2}})
+		next.Input(&Packet{Payload: []byte{3}})
+		synctest.Wait()
+		if !slices.Equal(got, []byte{1, 0, 3}) {
+			t.Fatalf("output %v, want [1 0 3]", got)
+		}
+	})
+}
