@@ -122,6 +122,7 @@ type producerDiagnostics struct {
 }
 
 type profileDiagnostics struct {
+	videoTimingStats
 	Channel         uint8    `json:"channel"`
 	Profile         string   `json:"profile"`
 	State           string   `json:"state"`
@@ -157,7 +158,8 @@ func (p *Producer) diagnostics() profileDiagnostics {
 		channels[i] = uint16(channel)
 	}
 	d := profileDiagnostics{
-		Channel: p.key.Channel, Profile: string(p.key.Stream),
+		videoTimingStats: p.timing.snapshot(),
+		Channel:          p.key.Channel, Profile: string(p.key.Stream),
 		State: p.state.String(), Generation: p.generation, Profiles: len(p.camera.profiles),
 		MainSessions: p.camera.mainSessions, OtherSessions: p.camera.otherSessions,
 		VideoCodec: p.pipeline.videoCodec,

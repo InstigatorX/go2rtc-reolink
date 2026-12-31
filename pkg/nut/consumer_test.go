@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
@@ -352,4 +353,44 @@ func TestConsumerWaitStop(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Wait blocked after Stop")
 	}
+}
+
+// A small timestamp reset used to pass through the NUT writer's large-jump
+// fallback. The shared receiver must bridge the gap before muxing.
+func TestConsumerReconnect(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := &consumerBuffer{}
+		c := NewConsumer(w, nil)
+		defer c.Stop()
+		codec := &core.Codec{Name: core.CodecPCMA, ClockRate: 8000}
+		media := c.Medias[1]
+		r := core.NewReceiver(media, codec)
+		if err := c.AddTrack(media, codec, r); err != nil {
+			t.Fatal(err)
+		}
+		c.Start()
+		send := func(ts uint32) {
+			r.Input(&rtp.Packet{Header: rtp.Header{Timestamp: ts}, Payload: []byte{1}})
+			synctest.Wait()
+		}
+		send(8000)
+		time.Sleep(20 * time.Millisecond)
+		send(8160)
+		time.Sleep(500 * time.Millisecond)
+		next := core.NewReceiver(media, codec)
+		r.Replace(next)
+		r = next
+		send(0)
+		send(160)
+		d, err := NewDemuxer(w)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []int64{0, 160, 4160, 4320} {
+			f, err := d.ReadFrame()
+			if err != nil || f.PTS != want {
+				t.Fatalf("frame %+v, err %v, want PTS %d", f, err, want)
+			}
+		}
+	})
 }

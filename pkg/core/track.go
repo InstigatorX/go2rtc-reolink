@@ -3,6 +3,7 @@ package core
 import (
 	"encoding/json"
 	"errors"
+	"sync/atomic"
 
 	"github.com/pion/rtp"
 )
@@ -11,6 +12,13 @@ var ErrCantGetTrack = errors.New("can't get track")
 
 type Receiver struct {
 	Node
+	session   atomic.Uint32
+	timeline  mediaTimeline
+	clockRate uint32
+
+	// Set before streaming if the producer already preserves a common
+	// audio/video clock across connections.
+	ContinuousClock bool `json:"-"`
 
 	// Deprecated: should be removed
 	Media *Media `json:"-"`
@@ -26,15 +34,34 @@ func NewReceiver(media *Media, codec *Codec) *Receiver {
 		Node:  Node{id: NewID(), Codec: codec},
 		Media: media,
 	}
+	// WebRTC can adopt a different payload type during negotiation.
+	// The clock rate is fixed for the lifetime of this receiver.
+	if codec != nil {
+		r.clockRate = codec.ClockRate
+	}
+	r.session.Store(r.id)
 	r.Input = func(packet *Packet) {
 		r.mu.Lock()
+		session := r.session.Load()
 		r.Bytes += len(packet.Payload)
 		r.Packets++
 		childs := r.childs
+		if len(childs) != 0 && !r.ContinuousClock && r.clockRate != 0 {
+			if ts := r.timeline.translate(packet.Timestamp, r.clockRate); ts != packet.Timestamp {
+				// The producer may reuse the packet. Share its payload only.
+				clone := *packet
+				clone.Timestamp = ts
+				packet = &clone
+			}
+		}
 		r.mu.Unlock()
 
 		for _, child := range childs {
-			child.Input(packet)
+			if child.inputFrom != nil {
+				child.inputFrom(r, session, packet)
+			} else {
+				child.Input(packet)
+			}
 		}
 	}
 	return r
@@ -56,12 +83,36 @@ func (r *Receiver) Senders() []*Sender {
 
 // Deprecated: should be removed
 func (r *Receiver) Replace(target *Receiver) {
-	MoveNode(&target.Node, &r.Node)
+	// Detach the timeline and its consumers at the same packet boundary.
+	// Never hold both receiver locks across a source swap.
+	r.mu.Lock()
+	timeline, children := r.timeline, r.childs
+	r.childs = nil
+	r.mu.Unlock()
+
+	target.mu.Lock()
+	if !timeline.start.IsZero() && !target.ContinuousClock && r.clockRate == target.clockRate {
+		timeline.pending = true
+		target.timeline = timeline
+	}
+	target.adoptLocked(children)
+	target.mu.Unlock()
+}
+
+// SourceChanged signals a new session that reuses the same receiver.
+func (r *Receiver) SourceChanged() {
+	r.mu.Lock()
+	r.session.Store(NewID())
+	r.timeline.pending = !r.timeline.start.IsZero()
+	r.mu.Unlock()
 }
 
 func (r *Receiver) Close() {
 	r.Node.Close()
 }
+
+// Private queue marker, never delivered as a media packet.
+var sourceChange = &Packet{}
 
 type Sender struct {
 	Node
@@ -71,12 +122,17 @@ type Sender struct {
 	// Deprecated:
 	Handler HandlerFunc `json:"-"`
 
+	// Set before binding. Called on the sender goroutine between the last
+	// queued packet from the old source and the first from its replacement.
+	OnSourceChange func() `json:"-"`
+
 	Bytes   int `json:"bytes,omitempty"`
 	Packets int `json:"packets,omitempty"`
 	Drops   int `json:"drops,omitempty"`
 
-	buf  chan *Packet
-	done chan struct{}
+	session uint32
+	buf     chan *Packet
+	done    chan struct{}
 }
 
 func NewSender(media *Media, codec *Codec) *Sender {
@@ -100,22 +156,43 @@ func NewSender(media *Media, codec *Codec) *Sender {
 		Media: media,
 		buf:   buf,
 	}
+	s.inputFrom = s.enqueue
 	s.Input = func(packet *Packet) {
-		s.mu.Lock()
-		// unblock write to nil chan - OK, write to closed chan - panic
-		select {
-		case s.buf <- packet:
-			s.Bytes += len(packet.Payload)
-			s.Packets++
-		default:
-			s.Drops++
-		}
-		s.mu.Unlock()
+		s.enqueue(nil, 0, packet)
 	}
 	s.Output = func(packet *Packet) {
 		s.Handler(packet)
 	}
 	return s
+}
+
+func (s *Sender) enqueue(from *Receiver, session uint32, packet *Packet) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if from != nil {
+		// A receiver can still be walking an old snapshot of its children.
+		if s.parent != &from.Node || session != from.session.Load() {
+			return
+		}
+		if s.OnSourceChange != nil && s.session != 0 && s.session != session {
+			// Keep the boundary pending if the queue is full.
+			select {
+			case s.buf <- sourceChange:
+			default:
+				s.Drops++
+				return
+			}
+		}
+		s.session = session
+	}
+	// Closing sets buf to nil so a late packet takes the default case.
+	select {
+	case s.buf <- packet:
+		s.Bytes += len(packet.Payload)
+		s.Packets++
+	default:
+		s.Drops++
+	}
 }
 
 // Deprecated: should be removed
@@ -146,6 +223,10 @@ func (s *Sender) Start() {
 	// pass buf directly so that it's impossible for buf to be nil
 	go func(buf chan *Packet) {
 		for packet := range buf {
+			if packet == sourceChange {
+				s.OnSourceChange()
+				continue
+			}
 			s.Output(packet)
 		}
 		close(s.done)

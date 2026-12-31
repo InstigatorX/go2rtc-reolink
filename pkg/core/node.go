@@ -28,10 +28,11 @@ type Node struct {
 	Input  HandlerFunc
 	Output HandlerFunc
 
-	id       uint32
-	childs   []*Node
-	parent   *Node
-	keyframe func()
+	id        uint32
+	childs    []*Node
+	parent    *Node
+	keyframe  func()
+	inputFrom func(*Receiver, uint32, *Packet)
 
 	mu sync.Mutex
 }
@@ -43,12 +44,11 @@ func (n *Node) WithParent(parent *Node) *Node {
 
 func (n *Node) AppendChild(child *Node) {
 	n.mu.Lock()
-	n.childs = append(n.childs, child)
-	n.mu.Unlock()
-
 	child.mu.Lock()
 	child.parent = n
 	child.mu.Unlock()
+	n.childs = append(n.childs, child)
+	n.mu.Unlock()
 }
 
 func (n *Node) RemoveChild(child *Node) {
@@ -105,14 +105,18 @@ func MoveNode(dst, src *Node) {
 	src.mu.Unlock()
 
 	dst.mu.Lock()
-	dst.childs = childs
+	dst.adoptLocked(childs)
 	dst.mu.Unlock()
+}
 
+// Publish the new parent before any packets can reach its senders.
+func (dst *Node) adoptLocked(childs []*Node) {
 	for _, child := range childs {
 		child.mu.Lock()
 		child.parent = dst
 		child.mu.Unlock()
 	}
+	dst.childs = childs
 }
 
 // OnKeyframe sets the handler that asks the source of this node for a keyframe.

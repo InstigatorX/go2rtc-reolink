@@ -64,6 +64,7 @@ type mediaPipeline struct {
 	epoch        mediaEpoch
 	sharedClock  bool
 	videoResyncs *atomic.Uint64
+	timing       *videoTiming
 
 	videoCodec     string
 	videoParams    string
@@ -197,6 +198,9 @@ func (m *mediaPipeline) videoFrame(packet baichuan.MediaPacket) (mediaFrame, err
 		m.suppressInvalidVideo()
 		return mediaFrame{malformed: true, converted: len(payload) != 0 && &payload[0] == &packet.Data[0]}, nil
 	}
+	if m.timing != nil && info.picture {
+		m.timing.observe(packet.Timestamp, packet.Codec, payload)
+	}
 	if !m.admitVideo(packet, payload, info) {
 		if packet.Kind == baichuan.MediaVideoI {
 			m.suppressInvalidVideo()
@@ -212,6 +216,9 @@ func (m *mediaPipeline) videoFrame(packet baichuan.MediaPacket) (mediaFrame, err
 	}
 	if m.videoTS.set && (packet.Timestamp-m.videoTS.last >= 1<<31 ||
 		m.videoResync && packet.Timestamp == m.videoTS.last) {
+		if !m.videoResync && m.timing != nil {
+			m.timing.timestampResync()
+		}
 		m.videoResync = true
 		m.videoPending = videoClockCandidate{}
 		return mediaFrame{}, nil

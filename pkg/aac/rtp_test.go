@@ -155,3 +155,56 @@ func TestRTPFrameLength(t *testing.T) {
 		})
 	}
 }
+
+func TestRTPPayClock(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		config   string
+		in, want []uint32
+	}{
+		{"rounding", "", []uint32{23, 1040, 2080}, []uint32{0, 1024, 2048}},
+		{"missing", "", make([]uint32, 7), []uint32{0, 1024, 2048, 3072, 4096, 5120, 6144}},
+		{"gap after reset", "", []uint32{100000, 101024, 0, 1024, 16000}, []uint32{0, 1024, 2048, 3072, 18048}},
+		{"wrap and gap", "", []uint32{0xfffffc00, 0, 48000}, []uint32{0, 1024, 49024}},
+		// AAC-ELD carries 480 samples. Exactly four frames of drift is
+		// tolerated. At four frames plus one tick, follow the source.
+		{"short ELD", "f8ec3000", []uint32{0, 2400, 2881}, []uint32{0, 480, 2881}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got []uint32
+			pay := RTPPay(&core.Codec{FmtpLine: FMTP + tc.config}, func(p *core.Packet) {
+				got = append(got, p.Timestamp)
+			})
+			for _, ts := range tc.in {
+				pay(&rtp.Packet{Header: rtp.Header{Timestamp: ts}, Payload: []byte{1}})
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("timestamps %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRTPPaySourceAndContinuousClocks(t *testing.T) {
+	var source, continuous []uint32
+	exact := RTPPayWithSourceClock(func(p *core.Packet) {
+		source = append(source, p.Timestamp)
+	})
+	fixed := RTPPayContinuous(nil, func(p *core.Packet) {
+		continuous = append(continuous, p.Timestamp)
+	})
+	for _, ts := range []uint32{0xfffffc00, 0, 2048, 20000, 0, 1030, 1030} {
+		p := &rtp.Packet{Header: rtp.Header{Timestamp: ts}, Payload: []byte{1}}
+		exact(p)
+		fixed(p)
+		if p.Timestamp != ts {
+			t.Fatal("changed shared timestamp")
+		}
+	}
+	if want := []uint32{0xfffffc00, 0, 2048, 20000, 21024, 22054, 23078}; !slices.Equal(source, want) {
+		t.Fatalf("source timestamps %v, want %v", source, want)
+	}
+	if want := []uint32{0, 1024, 2048, 3072, 4096, 5120, 6144}; !slices.Equal(continuous, want) {
+		t.Fatalf("backchannel timestamps %v, want %v", continuous, want)
+	}
+}

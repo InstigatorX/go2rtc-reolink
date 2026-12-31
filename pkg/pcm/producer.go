@@ -34,20 +34,23 @@ func Open(rd io.Reader) (*Producer, error) {
 }
 
 func (c *Producer) Start() error {
+	var next uint32
 	for {
 		payload := make([]byte, 1024)
 		if _, err := io.ReadFull(c.rd, payload); err != nil {
 			return err
 		}
 
-		c.Recv += 1024
+		c.Recv += len(payload)
+		ts := next
+		next += uint32(len(payload)) // Mono PCMU carries one sample per byte.
 
 		if len(c.Receivers) == 0 {
 			continue
 		}
 
 		pkt := &rtp.Packet{
-			Header:  rtp.Header{Timestamp: core.Now90000()},
+			Header:  rtp.Header{Timestamp: ts},
 			Payload: payload,
 		}
 		c.Receivers[0].WriteRTP(pkt)

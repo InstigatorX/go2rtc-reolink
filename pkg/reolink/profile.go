@@ -93,6 +93,7 @@ type Producer struct {
 	videoRate      atomic.Uint64
 	videoRateEpoch uint32 // Odd until an accepted recovery frame anchors the video rate.
 	videoResyncs   atomic.Uint64
+	timing         videoTiming
 
 	trackCheckInterval time.Duration
 	trackStallTimeout  time.Duration
@@ -121,6 +122,7 @@ func newProducer(
 	}
 	p.producerFormat = producerFormat{connection: &p.Connection, key: key, generation: generation}
 	p.pipeline.videoResyncs = &p.videoResyncs
+	p.pipeline.timing = &p.timing
 	return p
 }
 
@@ -228,6 +230,8 @@ func (p *Producer) initReceivers() {
 	p.Medias = p.pipeline.medias
 	for _, media := range p.pipeline.medias {
 		receiver := core.NewReceiver(media, media.Codecs[0])
+		// nextEpoch already aligns these tracks across profile replacements.
+		receiver.ContinuousClock = true
 		p.Receivers = append(p.Receivers, receiver)
 		if media.Kind == core.KindVideo {
 			p.video = receiver
@@ -336,6 +340,7 @@ func (p *Producer) noteDiscontinuity(probe *mediaProbe) {
 		probe.reset()
 	}
 	if !p.source.suppressVideo {
+		p.timing.discontinuity()
 		p.pipeline.suppressInvalidVideo()
 		p.invalidateVideoRate()
 	}

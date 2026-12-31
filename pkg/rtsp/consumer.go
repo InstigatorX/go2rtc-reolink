@@ -94,8 +94,18 @@ func (c *Conn) AddTrack(media *core.Media, codec *core.Codec, track *core.Receiv
 			return errors.New("rtsp: unsupported backchannel codec")
 		}
 	} else {
-		// important to send original codec for valid IsRTP check
-		sender.Handler = c.packetWriter(track.Codec, channel, codec.PayloadType)
+		// Use the original codec for the raw/RTP distinction.
+		src := track.Codec
+		if src.IsRTP() && src.ClockRate != 0 {
+			clock := &rtpContinuity{}
+			// Rebuild packetizers and discard any partial frame on reconnect.
+			sender.OnSourceChange = func() {
+				sender.Handler = c.newPacketWriter(src, channel, codec.PayloadType, clock)
+			}
+			sender.OnSourceChange()
+		} else {
+			sender.Handler = c.packetWriter(src, channel, codec.PayloadType)
+		}
 	}
 
 	sender.HandleRTP(track)
@@ -157,8 +167,13 @@ const (
 )
 
 func (c *Conn) packetWriter(codec *core.Codec, channel, payloadType uint8) core.HandlerFunc {
+	return c.newPacketWriter(codec, channel, payloadType, nil)
+}
+
+func (c *Conn) newPacketWriter(codec *core.Codec, channel, payloadType uint8, clock *rtpContinuity) core.HandlerFunc {
 	var buf []byte
 	var n int
+	first := true
 
 	ssrc := rand.Uint32() | 1
 
@@ -169,10 +184,13 @@ func (c *Conn) packetWriter(codec *core.Codec, channel, payloadType uint8) core.
 		buf = make([]byte, startAudioBuf)
 	}
 
+	var buffered rtp.Header
 	flushBuf := func() {
-		//log.Printf("[rtsp] channel:%2d write_size:%6d buffer_size:%6d", channel, n, len(buf))
 		if err := c.writeInterleavedData(buf[:n]); err == nil {
 			c.Send += n
+			if clock != nil {
+				clock.sent(&buffered)
+			}
 		}
 		n = 0
 	}
@@ -199,12 +217,13 @@ func (c *Conn) packetWriter(codec *core.Codec, channel, payloadType uint8) core.
 			clone.SSRC = ssrc
 		}
 
-		if !video {
-			packet.Marker = true // better to have marker on all audio packets
-		}
-
 		if len(packet.Payload) > maxInterleavedSize-rtpHdr {
 			return
+		}
+
+		if clock != nil {
+			clock.translate(&clone.Header, first)
+			first = false
 		}
 
 		size := rtpHdr + len(packet.Payload)
@@ -234,7 +253,10 @@ func (c *Conn) packetWriter(codec *core.Codec, channel, payloadType uint8) core.
 
 		n += 4 + size
 
-		if !packet.Marker || !c.playOK.Load() {
+		if clock != nil {
+			buffered = clone.Header
+		}
+		if (video && !clone.Marker) || !c.playOK.Load() {
 			// collect continious video packets to buffer
 			// or wait OK for PLAY command for backchannel
 			//log.Printf("[rtsp] collecting buffer ok=%t", c.playOK)
@@ -251,7 +273,14 @@ func (c *Conn) packetWriter(codec *core.Codec, channel, payloadType uint8) core.
 		case core.CodecH265:
 			handlerFunc = h265.RTPPay(c.PacketSize, handlerFunc)
 		case core.CodecAAC, core.CodecELD:
-			handlerFunc = aac.RTPPay(codec, handlerFunc)
+			if codec.Name == core.CodecAAC && c.mode == core.ModePassiveConsumer &&
+				c.URL != nil && c.URL.Query().Get("aac_clock") == "source" {
+				handlerFunc = aac.RTPPaySource(codec, handlerFunc)
+			} else if c.mode == core.ModeActiveProducer {
+				handlerFunc = aac.RTPPayContinuous(codec, handlerFunc)
+			} else {
+				handlerFunc = aac.RTPPay(codec, handlerFunc)
+			}
 		case core.CodecJPEG:
 			handlerFunc = mjpeg.RTPPay(handlerFunc)
 		}

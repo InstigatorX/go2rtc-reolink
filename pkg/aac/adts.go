@@ -88,17 +88,22 @@ func WriteADTSSize(b []byte, size uint16) {
 	return
 }
 
+// ADTS stores the number of raw data blocks minus one in the low two bits.
+func adtsSamples(header []byte) uint32 {
+	return (uint32(header[6]&3) + 1) * AUTime
+}
+
 func ADTSTimeSize(b []byte) uint32 {
-	var units uint32
+	var samples uint32
 	for len(b) > 0 {
 		size := adtsFrameSize(b)
 		if size == 0 {
 			return 0
 		}
+		samples += adtsSamples(b)
 		b = b[size:]
-		units++
 	}
-	return units * AUTime
+	return samples
 }
 
 func CodecToADTS(codec *core.Codec) []byte {

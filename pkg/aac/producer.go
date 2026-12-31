@@ -47,6 +47,9 @@ func Open(r io.Reader) (*Producer, error) {
 }
 
 func (c *Producer) Start() error {
+	// Raw ADTS has no clock. Timestamp each frame at its first sample,
+	// independent of how fast the reader delivers buffered data.
+	var next uint32
 	for {
 		// read ADTS header
 		adts := make([]byte, ADTSHeaderSize)
@@ -72,12 +75,14 @@ func (c *Producer) Start() error {
 
 		c.Recv += int(auSize)
 
+		ts := next
+		next += adtsSamples(adts)
 		if len(c.Receivers) == 0 {
 			continue
 		}
 
 		pkt := &rtp.Packet{
-			Header:  rtp.Header{Timestamp: core.Now90000()},
+			Header:  rtp.Header{Timestamp: ts},
 			Payload: payload,
 		}
 		c.Receivers[0].WriteRTP(pkt)
